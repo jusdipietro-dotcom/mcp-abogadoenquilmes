@@ -429,10 +429,13 @@ async def get_my_case(
 async def batch_ia_status() -> dict:
     """Estado del worker batch IA que analiza movimientos pendientes.
 
-    El worker vive dentro de causas-dashboard: arranca solo cuando el
-    contenedor bootea y se detiene solo cuando no quedan movimientos
-    pendientes. Por eso `running: false` con `pendientes: 0` es el estado
-    normal, no una falla.
+    El worker vive dentro de causas-dashboard. Cada pasada analiza los
+    pendientes y termina al vaciar la cola (`running: false`). Un supervisor
+    (`supervisor`, arranca con el contenedor) revisa cada
+    BATCH_ANALISIS_IDLE_POLL segundos (300 por defecto) y lanza otra pasada si
+    hay pendientes. Normal: `running: false` + `supervisor.activo: true` +
+    `pendientes: 0`. Si `supervisor.pausado: true`, alguien lo detuvo con
+    el stop del MCP.
 
     Usa una cascada Groq (6 modelos free) → Gemini 2.0/2.5 Flash (free) →
     opcionalmente Anthropic Haiku (si BATCH_IA_ENABLE_ANTHROPIC=true en env).
@@ -441,6 +444,8 @@ async def batch_ia_status() -> dict:
         {
             state: { running, started_at, procesados, errores, ultimo_modelo,
                      ultimo_error, workers, modelos_uso },
+            supervisor: { activo, pausado, poll_s, ultimo_chequeo,
+                          pasadas_lanzadas, ultimo_error },
             total_movimientos, analizados, pendientes, pct_done
         }
     """
