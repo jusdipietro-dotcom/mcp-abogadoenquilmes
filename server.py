@@ -16,9 +16,11 @@ works for every PC that registers this server with Claude Code.
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 import os
+import re
 from datetime import date, datetime
 from typing import Any
 
@@ -334,12 +336,74 @@ def _mov_sort_key(mov: dict) -> tuple:
     )
 
 
+# SCBA notification pages are stored with the portal menu (up to "Cerrar Sesión"),
+# trailing analytics scripts and sometimes escaped HTML. None of it is the ruling.
+_SCBA_CHROME_END = re.compile(r"^Cerrar Sesi.n[ \t]*$", re.MULTILINE)
+_CHROME_MAX_POS = 2000  # the portal menu is always at the very top of the page
+_SCRIPT_START = "window.dataLayer"
+_JS_VAR_LINE = re.compile(r"^var [^\n]*;[ \t]*$", re.MULTILINE)
+_NON_TEXT_TAGS = ("style", "script", "head")
+_TAG = re.compile(r"</?[a-zA-Z][^<>]*>")  # only tag-shaped spans, never "plazo < 5 ... > 100"
+_BLANK_LINES = re.compile(r"\n[ \t]*(?:\n[ \t]*)+")
+
+
+def _drop_blocks(markup: str, tag: str) -> str:
+    """Remove every <tag ...>...</tag> block with plain string search (linear time)."""
+    out, pos, lower = [], 0, markup.lower()
+    while True:
+        start = lower.find(f"<{tag}", pos)
+        end = lower.find(f"</{tag}", start) if start != -1 else -1
+        close = lower.find(">", end) if end != -1 else -1
+        if close == -1:
+            out.append(markup[pos:])
+            return "".join(out)
+        out.append(markup[pos:start])
+        pos = close + 1
+
+
+def _strip_markup(texto: str) -> str:
+    markup = html.unescape(texto)
+    for tag in _NON_TEXT_TAGS:
+        markup = _drop_blocks(markup, tag)
+    return _TAG.sub(" ", markup)
+
+
+def _clean_texto(texto: str) -> str:
+    """Remove SCBA portal chrome, page scripts and HTML markup from a movement text."""
+    chrome = _SCBA_CHROME_END.search(texto, 0, _CHROME_MAX_POS)
+    if chrome and texto[chrome.end():].strip():
+        texto = texto[chrome.end():]
+    cut = texto.find(_SCRIPT_START)
+    if cut != -1 and texto[:cut].strip():
+        texto = texto[:cut]
+    texto = _JS_VAR_LINE.sub("", texto)
+    if "&lt;" in texto:
+        texto = _strip_markup(texto)
+    return _BLANK_LINES.sub("\n", texto).strip()
+
+
+def _texto_preview(clean: str, descripcion: Any) -> str:
+    """First chars of the ruling body: what follows the movement description, if present."""
+    body = clean
+    if isinstance(descripcion, str) and descripcion.strip():
+        idx = clean.find(descripcion.strip())
+        rest = clean[idx + len(descripcion.strip()):] if idx != -1 else ""
+        if rest.strip():
+            body = rest
+    return body.strip()[:TEXTO_PREVIEW_CHARS].strip()
+
+
+def _with_clean_texto(mov: dict) -> dict:
+    """Same movement with `texto` cleaned (full text kept)."""
+    return {**mov, "texto": _clean_texto(mov.get("texto") or "")}
+
+
 def _without_texto(mov: dict) -> dict:
-    """Replace the full ruling text with a short preview and its length."""
-    texto = mov.get("texto") or ""
+    """Replace the full ruling text with a short preview and its (cleaned) length."""
+    clean = _clean_texto(mov.get("texto") or "")
     summary = {k: v for k, v in mov.items() if k != "texto"}
-    summary["texto_preview"] = texto[:TEXTO_PREVIEW_CHARS].strip()
-    summary["texto_chars"] = len(texto)
+    summary["texto_preview"] = _texto_preview(clean, mov.get("descripcion"))
+    summary["texto_chars"] = len(clean)
     return summary
 
 
@@ -360,13 +424,13 @@ def _shape_movimientos(
             raise ValueError(
                 f"Movimiento {movimiento_id} no encontrado en la causa {causa.get('id')}."
             )
-        page, offset, limit = [ordered[idx]], idx, 1
+        page, offset, limit = [_with_clean_texto(ordered[idx])], idx, 1
     else:
         limit = max(1, min(limit, MOVIMIENTOS_LIMIT_MAX))
         offset = max(0, offset)
         page = ordered[offset:offset + limit]
-        if not incluir_texto:
-            page = [_without_texto(m) for m in page]
+        shape = _with_clean_texto if incluir_texto else _without_texto
+        page = [shape(m) for m in page]
     return {
         **causa,
         "movimientos": page,
