@@ -3,7 +3,8 @@
 Exposes two surfaces over a single Streamable HTTP MCP endpoint:
 
 1. Jurisprudence — wraps the JurisArgentina FastAPI at juris.automaticialab.com.
-   Lets Claude search 285K+ Argentine court rulings with full text.
+   Lets Claude search hundreds of thousands of Argentine court rulings with
+   full text (`jurisprudence_stats` returns the current total).
 
 2. Causas — wraps the siteai-app Next.js portal at causas.abogadoenquilmes.com
    via a service-token endpoint (`/api/causas/mcp-list`). Lets Claude inspect
@@ -15,8 +16,10 @@ works for every PC that registers this server with Claude Code.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+from datetime import date, datetime
 from typing import Any
 
 import httpx
@@ -51,7 +54,8 @@ mcp = FastMCP(
     "abogadoenquilmes",
     instructions=(
         "Servidor MCP del estudio Di Pietro. Expone búsqueda de jurisprudencia "
-        "argentina (285K+ fallos: SAIJ, CSJN, JUBA, SCBA, PJN) y las causas "
+        "argentina (cientos de miles de fallos: SAIJ, CSJN, JUBA, SCBA, PJN; el "
+        "total actual lo da jurisprudence_stats) y las causas "
         "judiciales activas del usuario en MEV/SCBA. Usá search_jurisprudence "
         "para investigación legal y list_my_cases para revisar el estado de "
         "expedientes propios."
@@ -127,7 +131,8 @@ async def search_jurisprudence(
     per_page: int = 20,
     sort: str = "relevance",
 ) -> dict:
-    """Busca en la base de jurisprudencia argentina (285K+ fallos con texto completo).
+    """Busca en la base de jurisprudencia argentina (cientos de miles de fallos con texto completo;
+    el total actual lo da jurisprudence_stats).
 
     Combina full-text search en castellano (con stemming + acentos) con filtros
     estructurados. Devuelve resultados paginados + facetas por jurisdicción/materia/fuente.
@@ -147,9 +152,14 @@ async def search_jurisprudence(
         sort: relevance | fecha_desc | fecha_asc. Si no hay query, ignora relevance.
 
     Returns:
-        { total, page, per_page, pages, results: [{id, fuente, tribunal, jurisdiccion,
-        materia, fecha, caratula, actor, demandado, voces, url_original, sumario,
-        relevance}], filters: { jurisdicciones, materias, fuentes } }
+        { total, total_exact, page, per_page, pages, results: [{id, fuente, tribunal,
+        jurisdiccion, materia, fecha, caratula, actor, demandado, voces, url_original,
+        sumario, relevance}], filters: { jurisdicciones, materias, fuentes } }
+
+        `total_exact`: true si `total` es un conteo exacto. Si es false, `total` (y
+        por lo tanto `pages`) es una estimación del planificador y puede diferir
+        mucho del real (pasa sin filtros o si el conteo exacto excede el timeout).
+        Los conteos de `filters` siempre son exactos.
     """
     params: dict[str, Any] = {"page": page, "per_page": per_page, "sort": sort}
     if query:
@@ -168,6 +178,22 @@ async def search_jurisprudence(
     return await _get_json(_juris(), "/api/search", params)
 
 
+# Internal columns returned by /api/fallo that are useless (and huge) for clients.
+_FALLO_DROP_KEYS = ("tsv_busqueda",)
+
+
+def _clean_fallo(fallo: dict) -> dict:
+    """Drop internal columns and decode `metadata` when it arrives as a JSON string."""
+    cleaned = {k: v for k, v in fallo.items() if k not in _FALLO_DROP_KEYS}
+    metadata = cleaned.get("metadata")
+    if isinstance(metadata, str):
+        try:
+            cleaned["metadata"] = json.loads(metadata)
+        except ValueError:
+            pass  # not valid JSON: keep the original string
+    return cleaned
+
+
 @mcp.tool()
 async def get_fallo(fallo_id: int) -> dict:
     """Trae un fallo individual con texto completo (descarga on-demand de SAIJ si falta).
@@ -176,9 +202,11 @@ async def get_fallo(fallo_id: int) -> dict:
         fallo_id: ID numérico devuelto por search_jurisprudence (campo `id`).
 
     Returns:
-        Documento completo con texto_completo, sumario, voces, magistrados, etc.
+        Documento completo con texto_completo, sumario, voces, magistrados,
+        metadata (objeto), etc.
     """
-    return await _get_json(_juris(), f"/api/fallo/{fallo_id}")
+    fallo = await _get_json(_juris(), f"/api/fallo/{fallo_id}")
+    return _clean_fallo(fallo) if isinstance(fallo, dict) else fallo
 
 
 @mcp.tool()
@@ -191,20 +219,30 @@ async def jurisprudence_stats() -> dict:
     return await _get_json(_juris(), "/api/stats")
 
 
+# /api/voces hard-limits its answer to this many matches.
+VOCES_LIMIT_MAX = 20
+
+
 @mcp.tool()
-async def list_voces(query: str, limit: int = 20) -> dict:
+async def list_voces(query: str, limit: int = 20) -> Any:
     """Autocompleta voces/descriptores temáticos (ej: 'DAÑO', 'DESPIDO').
 
     Útil para encontrar el descriptor canónico antes de filtrar con search_jurisprudence.
 
     Args:
         query: prefijo o substring (min 2 chars).
-        limit: cantidad de matches a devolver.
+        limit: cantidad de matches a devolver, 1-20 (máximo 20), default 20.
 
     Returns:
-        { results: [{ voz, count }] }
+        Lista de { voz, count } ordenada por count descendente.
     """
-    return await _get_json(_juris(), "/api/voces", {"q": query, "limit": limit})
+    limit = max(1, min(limit, VOCES_LIMIT_MAX))
+    data = await _get_json(_juris(), "/api/voces", {"q": query, "limit": limit})
+    if isinstance(data, list):
+        return data[:limit]
+    if isinstance(data, dict) and isinstance(data.get("results"), list):
+        return {**data, "results": data["results"][:limit]}
+    return data
 
 
 @mcp.tool()
@@ -251,32 +289,151 @@ async def list_my_cases(
     return await _get_json(_causas(), "/api/mcp/causas", params)
 
 
-@mcp.tool()
-async def get_my_case(causa_id: int) -> dict:
-    """Trae una causa propia con todos sus movimientos cronológicos.
+# get_my_case post-processing (the upstream API always returns every movement
+# with its full ruling text, which can exceed 1M characters for large cases).
+MOVIMIENTOS_LIMIT_MAX = 200
+TEXTO_PREVIEW_CHARS = 300
+_MOV_DATE_FORMATS = ("%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y", "%d/%m/%y")
 
-    Cada movimiento incluye fecha, fojas, descripción, texto del proveído,
-    URL al proveído, y (si existe) nota del usuario y análisis IA.
+
+def _parse_mov_fecha(value: Any) -> date | None:
+    """Parse a movement date (SCBA uses DD/MM/YYYY); None when unparseable."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    # Drop a trailing time component (e.g. "10/12/2026 14:30").
+    if " " in text and "/" in text:
+        text = text.split(" ", 1)[0]
+    for fmt in _MOV_DATE_FORMATS:
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).date()
+    except ValueError:
+        return None
+
+
+def _mov_id(mov: dict) -> int | None:
+    try:
+        return int(mov.get("id"))
+    except (TypeError, ValueError):
+        return None
+
+
+def _mov_sort_key(mov: dict) -> tuple:
+    """Key for reverse sorting: dated first, newest date first, then highest id."""
+    fecha = _parse_mov_fecha(mov.get("fecha"))
+    mov_id = _mov_id(mov)
+    return (
+        fecha is not None,
+        fecha or date.min,
+        mov_id is not None,
+        mov_id if mov_id is not None else 0,
+    )
+
+
+def _without_texto(mov: dict) -> dict:
+    """Replace the full ruling text with a short preview and its length."""
+    texto = mov.get("texto") or ""
+    summary = {k: v for k, v in mov.items() if k != "texto"}
+    summary["texto_preview"] = texto[:TEXTO_PREVIEW_CHARS].strip()
+    summary["texto_chars"] = len(texto)
+    return summary
+
+
+def _shape_movimientos(
+    causa: dict,
+    limit: int,
+    offset: int,
+    incluir_texto: bool,
+    movimiento_id: int | None,
+) -> dict:
+    """Return a new causa dict with one page (or one movement) of movimientos."""
+    ordered = sorted(causa.get("movimientos") or [], key=_mov_sort_key, reverse=True)
+    if movimiento_id is not None:
+        idx = next(
+            (i for i, m in enumerate(ordered) if _mov_id(m) == movimiento_id), None
+        )
+        if idx is None:
+            raise ValueError(
+                f"Movimiento {movimiento_id} no encontrado en la causa {causa.get('id')}."
+            )
+        page, offset, limit = [ordered[idx]], idx, 1
+    else:
+        limit = max(1, min(limit, MOVIMIENTOS_LIMIT_MAX))
+        offset = max(0, offset)
+        page = ordered[offset:offset + limit]
+        if not incluir_texto:
+            page = [_without_texto(m) for m in page]
+    return {
+        **causa,
+        "movimientos": page,
+        "movimientos_total": len(ordered),
+        "movimientos_offset": offset,
+        "movimientos_limit": limit,
+        "movimientos_devueltos": len(page),
+    }
+
+
+@mcp.tool()
+async def get_my_case(
+    causa_id: int,
+    movimientos_limit: int = 20,
+    movimientos_offset: int = 0,
+    incluir_texto: bool = False,
+    movimiento_id: int | None = None,
+) -> dict:
+    """Trae una causa propia con sus movimientos, del más nuevo al más viejo.
+
+    Cada movimiento incluye fecha, fojas, descripción, URL al proveído y (si
+    existe) nota del usuario y análisis IA. Los movimientos vienen paginados y,
+    por defecto, SIN el texto completo del proveído (puede pesar >1M caracteres
+    en causas grandes): en su lugar traen `texto_preview` (primeros 300
+    caracteres) y `texto_chars` (largo del texto completo).
+
+    Para leer el texto completo de un proveído puntual: tomá su `id` de esta
+    misma respuesta y volvé a llamar con `movimiento_id=<id>`.
 
     Args:
         causa_id: id numérico devuelto por list_my_cases (campo `id`).
+        movimientos_limit: cantidad de movimientos a devolver, 1-200, default 20.
+        movimientos_offset: cuántos movimientos saltear (paginación), default 0.
+        incluir_texto: si es true, cada movimiento trae `texto` completo en lugar
+            de `texto_preview`/`texto_chars`. Usar con limit chico.
+        movimiento_id: si se indica, devuelve sólo ese movimiento con `texto`
+            completo (ignora limit/offset/incluir_texto). Error si no existe.
 
     Returns:
         Causa con `movimientos: [{ id, fecha, fojas, descripcion, proveido_url,
-        texto, link_url, nota_usuario?, analisis_ia? }, ...]`
+        texto_preview, texto_chars (o texto), link_url, nota_usuario?,
+        analisis_ia? }, ...]` más `movimientos_total` (movimientos disponibles; usar este y no
+        `total_movimientos`, que es un contador del portal y puede diferir),
+        `movimientos_offset`, `movimientos_limit` y `movimientos_devueltos`.
+        Hay más páginas si offset + devueltos < movimientos_total.
     """
     if not CAUSAS_SERVICE_TOKEN:
         raise RuntimeError(
             "CAUSAS_SERVICE_TOKEN no configurado en el MCP server."
         )
-    return await _get_json(_causas(), f"/api/mcp/causas/{causa_id}")
+    causa = await _get_json(_causas(), f"/api/mcp/causas/{causa_id}")
+    if not isinstance(causa, dict):
+        return causa
+    return _shape_movimientos(
+        causa, movimientos_limit, movimientos_offset, incluir_texto, movimiento_id
+    )
 
 
 @mcp.tool()
 async def batch_ia_status() -> dict:
     """Estado del worker batch IA que analiza movimientos pendientes.
 
-    El worker corre 24/7 dentro de causas-dashboard (autostart al boot).
+    El worker vive dentro de causas-dashboard: arranca solo cuando el
+    contenedor bootea y se detiene solo cuando no quedan movimientos
+    pendientes. Por eso `running: false` con `pendientes: 0` es el estado
+    normal, no una falla.
+
     Usa una cascada Groq (6 modelos free) → Gemini 2.0/2.5 Flash (free) →
     opcionalmente Anthropic Haiku (si BATCH_IA_ENABLE_ANTHROPIC=true en env).
 
