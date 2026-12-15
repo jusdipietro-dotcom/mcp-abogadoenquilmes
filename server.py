@@ -570,6 +570,61 @@ async def mis_vencimientos_y_alertas(
     return await _get_json(_causas(), "/api/mcp/vencimientos", params)
 
 
+PLAZO_DIAS_MAX = 365
+
+
+@mcp.tool()
+async def calcular_plazo(dias: int, fecha_inicio: str | None = None) -> dict:
+    """Calcula el vencimiento de un plazo procesal en días hábiles judiciales (PBA).
+
+    Herramienta de SOLO LECTURA y determinista: es aritmética sobre el
+    calendario judicial cargado, no interviene ningún modelo de IA. Asiste al
+    cómputo y NO reemplaza la verificación del abogado.
+
+    El día de inicio es el de la notificación y NO se cuenta (art. 156 CPCC
+    PBA): el plazo corre desde el día hábil siguiente. Se saltean fines de
+    semana y los días inhábiles cargados en el calendario.
+
+    ADVERTENCIA: el calendario solo tiene cargados los días inhábiles ciertos
+    (feriados de fecha fija, Semana Santa, Carnaval y feria judicial de enero).
+    Los feriados trasladables, la feria judicial de invierno, los puentes
+    turísticos y los asuetos solo cuentan si se cargaron a mano. Si
+    `pendientes_en_el_rango` no está vacío, el vencimiento real puede ser
+    POSTERIOR al calculado: hay que verificarlo antes de usarlo. Aunque esté
+    vacío, puentes y asuetos no se detectan (ver `advertencia`).
+
+    Args:
+        dias: cantidad de días hábiles del plazo, 0-365 (fuera de ese rango
+            da error, no se ajusta). En la práctica el máximo ronda 270 días
+            hábiles: un plazo que supera 400 días corridos devuelve error.
+        fecha_inicio: fecha de la notificación, formato YYYY-MM-DD. Si se
+            omite, se usa la fecha de hoy en Argentina.
+
+    Returns:
+        { fecha_inicio, dias_habiles, fecha_vencimiento, dias_salteados:
+        [{ fecha, motivo }] (cada día no contado y por qué), dias_corridos,
+        anios_sin_calendario (años del rango sin calendario sembrado: el
+        cálculo puede estar incompleto), pendientes_en_el_rango: [{
+        fecha_nominal, motivo, detalle }] (feriados trasladables y feria de
+        invierno no cargados que podrían caer en este plazo), cargo_de_gracia:
+        { fecha, detalle } (art. 124 CPCC PBA: primeras dos horas del despacho
+        del día hábil siguiente al vencimiento; hereda las mismas advertencias
+        del vencimiento), calendario_manual_cargado
+        (true si hay días cargados a mano en el rango), advertencia }.
+    """
+    if not CAUSAS_SERVICE_TOKEN:
+        raise RuntimeError(
+            "CAUSAS_SERVICE_TOKEN no configurado en el MCP server."
+        )
+    if not 0 <= int(dias) <= PLAZO_DIAS_MAX:
+        # Never clamp a legal term silently: a different `dias` is a different answer.
+        raise ValueError(f"dias debe estar entre 0 y {PLAZO_DIAS_MAX}; se recibió {dias}.")
+    params: dict[str, Any] = {"dias": int(dias)}
+    if fecha_inicio:
+        params["fecha_inicio"] = fecha_inicio.strip()
+    return await _get_json(_causas(), "/api/mcp/plazos", params)
+
+
 @mcp.tool()
 async def batch_ia_status() -> dict:
     """Estado del worker batch IA que analiza movimientos pendientes.
