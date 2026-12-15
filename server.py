@@ -269,17 +269,24 @@ async def list_my_cases(
 ) -> dict:
     """Lista las causas judiciales del estudio (MEV/SCBA + PJN nacional).
 
-    Devuelve causas con carátula, expediente, juzgado, fechas, próxima audiencia.
+    Devuelve los datos generales de cada causa (carátula, expediente, juzgado,
+    portal y fechas). No incluye audiencias ni vencimientos: para eso use
+    mis_vencimientos_y_alertas.
     Backend: causas-dashboard-mev → tabla `causas` en siteai-db.
 
     Args:
-        search: match parcial case-insensitive en caratula, nro_expediente o juzgado.
+        search: coincidencia parcial en caratula, nro_expediente, court_name o
+            expediente_pjn, sin distinguir mayúsculas ni acentos. Busca en TODAS
+            las causas (no solo en la página actual).
         page: 1-indexed.
         limit: 1-200, default 50.
 
     Returns:
-        { causas: [{ id, caratula, nro_expediente, juzgado, ultima_actualizacion,
-        notificaciones_sin_leer, ... }], total, page, limit, pages }
+        { causas: [{ id, caratula, nro_expediente, estado, court_name (juzgado),
+        set_name, pid_juzgado, nid_causa, fecha_inicio, portal (SCBA|PJN),
+        expediente_pjn, ver_causa_url, total_movimientos, ultima_actualizacion,
+        procesando_por, ultimo_movimiento_fecha, created_at, updated_at }],
+        total, page, limit, pages }. `total` es exacto (con o sin búsqueda).
     """
     if not CAUSAS_SERVICE_TOKEN:
         raise RuntimeError(
@@ -487,6 +494,69 @@ async def get_my_case(
     return _shape_movimientos(
         causa, movimientos_limit, movimientos_offset, incluir_texto, movimiento_id
     )
+
+
+VENCIMIENTOS_DIAS_MAX = 365
+VENCIMIENTOS_LIMIT_MAX = 500
+
+
+def _clamp(value: int, low: int, high: int) -> int:
+    return max(low, min(int(value), high))
+
+
+@mcp.tool()
+async def mis_vencimientos_y_alertas(
+    dias: int = 30,
+    causa_id: int | None = None,
+    limit: int = 25,
+) -> dict:
+    """Resumen de vencimientos, audiencias, alertas y riesgos abiertos de las causas.
+
+    Herramienta de SOLO LECTURA: no crea, modifica ni cierra nada.
+
+    Combina tres listas:
+    - agenda: vencimientos y audiencias próximos (tareas con fecha de vencimiento
+      pendientes o en curso, y cuotas de honorarios impagas; las audiencias
+      aparecen cuando están cargadas como tareas). Incluye también
+      todo lo ya vencido (`vencido: true`). Primero lo próximo (de lo más
+      cercano a lo más lejano) y después lo vencido (de lo más reciente a lo
+      más viejo).
+    - alertas: alertas abiertas generadas por el análisis de los movimientos
+      (qué acción requiere cada uno), ordenadas por urgencia (alta, media,
+      resto) y, dentro de cada nivel, de la más nueva a la más vieja.
+    - riesgos: riesgos abiertos detectados por causa (por ejemplo, plazos o
+      caducidades), ordenados por severidad (critica, alta, media).
+
+    Args:
+        dias: horizonte de la agenda en días desde hoy, 1-365, default 30.
+        causa_id: si se indica, filtra las tres listas a esa causa (campo `id`
+            de list_my_cases).
+        limit: máximo de elementos por lista, 1-500, default 25. Si
+            `truncado` es true, subilo o filtrá por `causa_id`.
+
+    Returns:
+        { desde (fecha de hoy, ISO), dias, agenda: [{ tipo (tarea|cuota), fecha,
+        titulo, vencido, causa_id, caratula, ... }], alertas: [{ movimiento_id,
+        urgencia, accion_tipo, accion_resumen, causa_id, caratula, mov_fecha,
+        ... }], riesgos: [{ id, causa_id, tipo, severidad, titulo, detalle,
+        fundamento, detectado_at, caratula, ... }], totales: { agenda, alertas,
+        riesgos } (cantidad devuelta en cada lista), truncado (true si alguna
+        lista tenía más elementos que `limit`), errores }.
+        `errores` es un objeto { seccion: tipo de error } con las secciones que no se
+        pudieron cargar; esas secciones vienen vacías y el resto se devuelve
+        igual. Si está vacío, todo se cargó bien.
+    """
+    if not CAUSAS_SERVICE_TOKEN:
+        raise RuntimeError(
+            "CAUSAS_SERVICE_TOKEN no configurado en el MCP server."
+        )
+    params: dict[str, Any] = {
+        "dias": _clamp(dias, 1, VENCIMIENTOS_DIAS_MAX),
+        "limit": _clamp(limit, 1, VENCIMIENTOS_LIMIT_MAX),
+    }
+    if causa_id is not None:
+        params["causa_id"] = causa_id
+    return await _get_json(_causas(), "/api/mcp/vencimientos", params)
 
 
 @mcp.tool()
