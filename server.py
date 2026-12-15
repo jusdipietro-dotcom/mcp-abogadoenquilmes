@@ -148,7 +148,10 @@ async def search_jurisprudence(
         fecha_desde: YYYY-MM-DD.
         fecha_hasta: YYYY-MM-DD.
         voces: descriptor exacto (ej: "DAÑO MORAL").
-        fuente: saij, csjn, juba, pjn, sanjuan.
+        fuente: scba_primera (sentencias de primera instancia PBA, la más grande),
+            saij, juba, scba_camara, csjn, pjn, scba_corte, sanjuan.
+            SAIJ trae solo el sumario y casi nunca tribunal/materia: filtrar
+            por materia o tribunal deja afuera la mayoría de sus fallos.
         page: 1-indexed.
         per_page: 1-100, default 20.
         sort: relevance | fecha_desc | fecha_asc. Si no hay query, ignora relevance.
@@ -156,7 +159,13 @@ async def search_jurisprudence(
     Returns:
         { total, total_exact, page, per_page, pages, results: [{id, fuente, tribunal,
         jurisdiccion, materia, fecha, caratula, actor, demandado, voces, url_original,
-        sumario, relevance}], filters: { jurisdicciones, materias, fuentes } }
+        sumario, fragmento, relevance}], filters: { jurisdicciones, materias, fuentes } }
+
+        `fragmento` (solo si hay query): hasta dos pasajes del texto completo (o del
+        sumario) alrededor de los términos buscados, marcados «así». Sirve para ver
+        por qué matchea cada fallo sin abrirlo. Si no tiene marcas, la coincidencia
+        está en otro campo (carátula o voces). Es null si no hay query o si el
+        cálculo excedió su timeout.
 
         `total_exact`: true si `total` es un conteo exacto. Si es false, `total` (y
         por lo tanto `pages`) es una estimación del planificador y puede diferir
@@ -270,8 +279,8 @@ async def list_my_cases(
     """Lista las causas judiciales del estudio (MEV/SCBA + PJN nacional).
 
     Devuelve los datos generales de cada causa (carátula, expediente, juzgado,
-    portal y fechas). No incluye audiencias ni vencimientos: para eso use
-    mis_vencimientos_y_alertas.
+    portal y fechas). No incluye vencimientos (use mis_vencimientos_y_alertas)
+    ni audiencias (están en el Google Calendar del estudio).
     Backend: causas-dashboard-mev → tabla `causas` en siteai-db.
 
     Args:
@@ -510,14 +519,16 @@ async def mis_vencimientos_y_alertas(
     causa_id: int | None = None,
     limit: int = 25,
 ) -> dict:
-    """Resumen de vencimientos, audiencias, alertas y riesgos abiertos de las causas.
+    """Resumen de vencimientos, alertas y riesgos abiertos de las causas.
 
     Herramienta de SOLO LECTURA: no crea, modifica ni cierra nada.
 
     Combina tres listas:
-    - agenda: vencimientos y audiencias próximos (tareas con fecha de vencimiento
-      pendientes o en curso, y cuotas de honorarios impagas; las audiencias
-      aparecen cuando están cargadas como tareas). Incluye también
+    - agenda: vencimientos próximos (tareas con fecha de vencimiento
+      pendientes o en curso, y cuotas de honorarios impagas). El estudio
+      agenda las audiencias en Google Calendar (acá solo aparecen si además
+      se cargaron como tarea): para una vista completa, cruzá esta lista con
+      los eventos del calendario. Incluye también
       todo lo ya vencido (`vencido: true`). Primero lo próximo (de lo más
       cercano a lo más lejano) y después lo vencido (de lo más reciente a lo
       más viejo).
